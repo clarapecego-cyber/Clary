@@ -1,0 +1,6 @@
+{
+  "name": "Clary — Clara De Sousa Pecego Voice Assistant",
+  "description": "Minimalist trilingual voice assistant representing Clara De Sousa Pecego in English, French, and Spanish.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
