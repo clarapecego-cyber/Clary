@@ -3,6 +3,7 @@ import type { LanguageCode } from '../data/claraProfile';
 
 export type VoiceStatus = 'idle' | 'connecting' | 'listening' | 'speaking';
 export type MicIssue = 'none' | 'denied' | 'not-found' | 'unsupported' | 'failed';
+type TransportMode = 'none' | 'ws' | 'http';
 
 export interface TranscriptEntry {
   id: string;
@@ -45,6 +46,24 @@ class ClaryPcmCaptureProcessor extends AudioWorkletProcessor {
 }
 registerProcessor('clary-pcm-capture', ClaryPcmCaptureProcessor);
 `;
+
+const CONNECTION_ERROR_TEXT: Record<LanguageCode, string> = {
+  en: 'Unable to reach Clary right now. Please try starting the conversation again.',
+  fr: 'Impossible de joindre Clary pour le moment. Veuillez réessayer de lancer la conversation.',
+  es: 'No fue posible conectar con Clary en este momento. Intenta iniciar la conversación nuevamente.',
+};
+
+const TIMEOUT_ERROR_TEXT: Record<LanguageCode, string> = {
+  en: 'Connection to Clary timed out. Please try again.',
+  fr: 'La connexion avec Clary a expiré. Veuillez réessayer.',
+  es: 'Se agotó el tiempo de conexión con Clary. Inténtalo de nuevo.',
+};
+
+const AUDIO_INIT_ERROR_TEXT: Record<LanguageCode, string> = {
+  en: 'Your browser could not initialize Web Audio. Please reload or try another browser.',
+  fr: 'Votre navigateur n’a pas pu initialiser l’audio. Veuillez recharger la page ou essayer un autre navigateur.',
+  es: 'Tu navegador no pudo inicializar el audio web. Recarga la página o prueba con otro navegador.',
+};
 
 function getAudioContextConstructor(): typeof AudioContext {
   const win = window as Window & { webkitAudioContext?: typeof AudioContext };
@@ -157,8 +176,16 @@ export function useClaryVoice(): UseClaryVoiceReturn {
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
 
   const sessionIdRef = useRef<number>(0);
+  const languageRef = useRef<LanguageCode>('en');
+  const transportModeRef = useRef<TransportMode>('none');
   const wsRef = useRef<WebSocket | null>(null);
+  const httpSessionIdRef = useRef<string | null>(null);
+  const httpAbortRef = useRef<AbortController | null>(null);
+  const httpAudioQueueRef = useRef<Float32Array[]>([]);
+  const httpAudioFlushingRef = useRef<boolean>(false);
+
   const connectTimeoutRef = useRef<number | null>(null);
+  const wsFallbackTimerRef = useRef<number | null>(null);
 
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
@@ -253,10 +280,18 @@ export function useClaryVoice(): UseClaryVoiceReturn {
     sessionIdRef.current += 1;
     isReadyRef.current = false;
     turnOpenSpeakerRef.current = null;
+    transportModeRef.current = 'none';
+    httpAudioQueueRef.current = [];
+    httpAudioFlushingRef.current = false;
 
     if (connectTimeoutRef.current !== null) {
       window.clearTimeout(connectTimeoutRef.current);
       connectTimeoutRef.current = null;
+    }
+
+    if (wsFallbackTimerRef.current !== null) {
+      window.clearTimeout(wsFallbackTimerRef.current);
+      wsFallbackTimerRef.current = null;
     }
 
     clearScheduledPlayback();
@@ -291,6 +326,22 @@ export function useClaryVoice(): UseClaryVoiceReturn {
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close();
       }
+    }
+
+    if (httpAbortRef.current) {
+      httpAbortRef.current.abort();
+      httpAbortRef.current = null;
+    }
+
+    if (httpSessionIdRef.current) {
+      const sid = httpSessionIdRef.current;
+      httpSessionIdRef.current = null;
+      fetch(`/api/live/input/${encodeURIComponent(sid)}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'stop' }),
+      }).catch(() => {});
     }
 
     setStatus('idle');
@@ -337,7 +388,7 @@ export function useClaryVoice(): UseClaryVoiceReturn {
     const float32 = base64Pcm16ToFloat32(base64Pcm);
     if (float32.length === 0) return;
 
-    // Web Audio createBuffer(..., 24000) plays cleanly at 24kHz even if outputCtx uses native 44.1/48kHz
+    // Web Audio createBuffer(..., 24000) plays accurately at 24kHz regardless of outputCtx hardware sample rate
     const audioBuffer = outputCtx.createBuffer(1, float32.length, 24000);
     audioBuffer.copyToChannel(float32, 0);
 
@@ -370,6 +421,245 @@ export function useClaryVoice(): UseClaryVoiceReturn {
     source.start(startTime);
   }, []);
 
+  const flushHttpAudioQueue = useCallback(async (activeSessionId: number) => {
+    if (httpAudioFlushingRef.current) return;
+    httpAudioFlushingRef.current = true;
+
+    try {
+      while (
+        sessionIdRef.current === activeSessionId &&
+        transportModeRef.current === 'http' &&
+        httpSessionIdRef.current &&
+        httpAudioQueueRef.current.length > 0
+      ) {
+        const chunks = httpAudioQueueRef.current.splice(0, httpAudioQueueRef.current.length);
+        let totalLen = 0;
+        for (const c of chunks) totalLen += c.length;
+        const merged = new Float32Array(totalLen);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.length;
+        }
+
+        const base64Audio = float32ToBase64Pcm16(merged);
+        const sid = httpSessionIdRef.current;
+        if (!sid) break;
+
+        const res = await fetch(`/api/live/input/${encodeURIComponent(sid)}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'audio', data: base64Audio }),
+        });
+
+        if (!res.ok) {
+          break;
+        }
+      }
+    } catch {
+      // Ignore transient audio flush error; SSE stream manages lifecycle
+    } finally {
+      httpAudioFlushingRef.current = false;
+    }
+  }, []);
+
+  const sendPcm16kChunk = useCallback(
+    (resampled16k: Float32Array, activeSessionId: number) => {
+      if (sessionIdRef.current !== activeSessionId || !isReadyRef.current) return;
+
+      if (transportModeRef.current === 'ws') {
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'audio', data: float32ToBase64Pcm16(resampled16k) }));
+        }
+      } else if (transportModeRef.current === 'http' && httpSessionIdRef.current) {
+        httpAudioQueueRef.current.push(resampled16k);
+        // Prevent unbounded backlog if network stalls
+        if (httpAudioQueueRef.current.length > 12) {
+          httpAudioQueueRef.current.splice(0, httpAudioQueueRef.current.length - 4);
+        }
+        void flushHttpAudioQueue(activeSessionId);
+      }
+    },
+    [flushHttpAudioQueue],
+  );
+
+  const handleServerEvent = useCallback(
+    (msg: Record<string, unknown>, activeSessionId: number) => {
+      if (sessionIdRef.current !== activeSessionId) return;
+
+      switch (msg.type) {
+        case 'ready':
+          if (connectTimeoutRef.current !== null) {
+            window.clearTimeout(connectTimeoutRef.current);
+            connectTimeoutRef.current = null;
+          }
+          if (wsFallbackTimerRef.current !== null) {
+            window.clearTimeout(wsFallbackTimerRef.current);
+            wsFallbackTimerRef.current = null;
+          }
+          isReadyRef.current = true;
+          setStatus('listening');
+          break;
+        case 'audio':
+          if (typeof msg.data === 'string') {
+            scheduleAudioChunk(msg.data, activeSessionId);
+          }
+          break;
+        case 'inputTranscript':
+          if (typeof msg.text === 'string') {
+            appendTranscriptChunk('user', msg.text);
+          }
+          break;
+        case 'outputTranscript':
+          if (typeof msg.text === 'string') {
+            appendTranscriptChunk('clary', msg.text);
+          }
+          break;
+        case 'interrupted':
+          clearScheduledPlayback();
+          turnOpenSpeakerRef.current = null;
+          if (isReadyRef.current) {
+            setStatus('listening');
+          }
+          break;
+        case 'turnComplete':
+          turnOpenSpeakerRef.current = null;
+          break;
+        case 'error':
+          setError(
+            typeof msg.message === 'string'
+              ? msg.message
+              : CONNECTION_ERROR_TEXT[languageRef.current],
+          );
+          cleanupResources();
+          break;
+        case 'closed':
+          if (sessionIdRef.current === activeSessionId) {
+            cleanupResources();
+          }
+          break;
+      }
+    },
+    [appendTranscriptChunk, cleanupResources, clearScheduledPlayback, scheduleAudioChunk],
+  );
+
+  const startHttpStreamTransport = useCallback(
+    async (activeSessionId: number, language: LanguageCode, initialPrompt?: string) => {
+      if (sessionIdRef.current !== activeSessionId) return;
+
+      // Cleanly detach any pending WebSocket attempt
+      if (wsFallbackTimerRef.current !== null) {
+        window.clearTimeout(wsFallbackTimerRef.current);
+        wsFallbackTimerRef.current = null;
+      }
+      if (wsRef.current) {
+        const oldWs = wsRef.current;
+        wsRef.current = null;
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        try {
+          oldWs.close();
+        } catch {
+          // Ignore
+        }
+      }
+
+      transportModeRef.current = 'http';
+      const abortController = new AbortController();
+      httpAbortRef.current = abortController;
+
+      try {
+        const createRes = await fetch('/api/live/session', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ language, initialPrompt }),
+          signal: abortController.signal,
+        });
+
+        if (sessionIdRef.current !== activeSessionId) return;
+
+        if (!createRes.ok) {
+          let errMsg = CONNECTION_ERROR_TEXT[language];
+          try {
+            const errBody = await createRes.json();
+            if (typeof errBody?.error === 'string') errMsg = errBody.error;
+          } catch {
+            // Keep default message
+          }
+          setError(errMsg);
+          cleanupResources();
+          return;
+        }
+
+        const { sessionId } = (await createRes.json()) as { sessionId?: string };
+        if (!sessionId || sessionIdRef.current !== activeSessionId) return;
+
+        httpSessionIdRef.current = sessionId;
+
+        const streamRes = await fetch(`/api/live/stream/${encodeURIComponent(sessionId)}`, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { Accept: 'text/event-stream' },
+          signal: abortController.signal,
+        });
+
+        if (sessionIdRef.current !== activeSessionId) return;
+
+        if (!streamRes.ok || !streamRes.body) {
+          setError(CONNECTION_ERROR_TEXT[language]);
+          cleanupResources();
+          return;
+        }
+
+        const reader = streamRes.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (sessionIdRef.current === activeSessionId) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            for (const line of lines) {
+              if (!line.startsWith('data:')) continue;
+              const jsonText = line.slice(5).trim();
+              if (!jsonText) continue;
+              try {
+                const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+                handleServerEvent(parsed, activeSessionId);
+              } catch {
+                // Ignore malformed SSE frame
+              }
+            }
+          }
+        }
+
+        if (sessionIdRef.current === activeSessionId) {
+          cleanupResources();
+        }
+      } catch (err) {
+        if (abortController.signal.aborted || sessionIdRef.current !== activeSessionId) {
+          return;
+        }
+        const message =
+          err instanceof Error && err.message ? CONNECTION_ERROR_TEXT[language] : CONNECTION_ERROR_TEXT[language];
+        setError(message);
+        cleanupResources();
+      }
+    },
+    [cleanupResources, handleServerEvent],
+  );
+
   const attachMicrophonePipeline = useCallback(
     async (inputCtx: AudioContext, activeSessionId: number) => {
       cleanupMicrophone();
@@ -390,7 +680,6 @@ export function useClaryVoice(): UseClaryVoiceReturn {
           },
         });
       } catch (primaryErr) {
-        // Fallback to minimal audio constraint if browser rejects specific constraint keys
         const issue = classifyMicError(primaryErr);
         if (issue === 'denied' || issue === 'not-found') {
           setMicIssue(issue);
@@ -421,8 +710,8 @@ export function useClaryVoice(): UseClaryVoiceReturn {
       const source = inputCtx.createMediaStreamSource(stream);
       sourceNodeRef.current = source;
 
-      // Buffer ~100ms at native sample rate before downsampling to 16kHz and streaming
-      const targetChunkSamples = Math.max(1600, Math.round(inputCtx.sampleRate * 0.1));
+      // Buffer ~120ms at native sample rate before downsampling to 16kHz and streaming
+      const targetChunkSamples = Math.max(1920, Math.round(inputCtx.sampleRate * 0.12));
       let pendingChunks: Float32Array[] = [];
       let pendingLength = 0;
 
@@ -438,8 +727,6 @@ export function useClaryVoice(): UseClaryVoiceReturn {
         micLevelRef.current = computeFloatRms(chunk);
 
         if (!isReadyRef.current) return;
-        const ws = wsRef.current;
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
         pendingChunks.push(chunk);
         pendingLength += chunk.length;
@@ -455,8 +742,7 @@ export function useClaryVoice(): UseClaryVoiceReturn {
           pendingLength = 0;
 
           const resampled = downsampleTo16k(merged, inputCtx.sampleRate);
-          const base64Audio = float32ToBase64Pcm16(resampled);
-          ws.send(JSON.stringify({ type: 'audio', data: base64Audio }));
+          sendPcm16kChunk(resampled, activeSessionId);
         }
       };
 
@@ -464,9 +750,11 @@ export function useClaryVoice(): UseClaryVoiceReturn {
       silentGain.gain.value = 0;
       silentGainRef.current = silentGain;
 
-      // Prefer AudioWorklet (off-main-thread, reliable across modern browsers), with ScriptProcessor fallback
       let usedWorklet = false;
-      if (typeof inputCtx.audioWorklet?.addModule === 'function' && typeof AudioWorkletNode !== 'undefined') {
+      if (
+        typeof inputCtx.audioWorklet?.addModule === 'function' &&
+        typeof AudioWorkletNode !== 'undefined'
+      ) {
         try {
           const blob = new Blob([WORKLET_PROCESSOR_CODE], { type: 'application/javascript' });
           const blobUrl = URL.createObjectURL(blob);
@@ -504,13 +792,14 @@ export function useClaryVoice(): UseClaryVoiceReturn {
         silentGain.connect(inputCtx.destination);
       }
     },
-    [cleanupMicrophone],
+    [cleanupMicrophone, sendPcm16kChunk],
   );
 
   const startConversation = useCallback(
     async (language: LanguageCode, initialPrompt?: string) => {
       cleanupResources();
       const currentSessionId = sessionIdRef.current;
+      languageRef.current = language;
 
       setError(null);
       setMicIssue('none');
@@ -528,15 +817,14 @@ export function useClaryVoice(): UseClaryVoiceReturn {
         ]);
       }
 
-      // Create BOTH AudioContexts synchronously inside the user gesture before any await
-      // (prevents Safari suspended-context lock and Firefox sample-rate mismatch crashes)
+      // Create BOTH AudioContexts synchronously inside the user click gesture before any await
       let outputCtx: AudioContext;
       let inputCtx: AudioContext;
       try {
         outputCtx = createAudioContextSafe(24000);
-        inputCtx = createAudioContextSafe(); // Native hardware sample rate (44.1kHz / 48kHz), resampled to 16kHz
+        inputCtx = createAudioContextSafe(); // Native hardware rate, resampled to 16kHz
       } catch {
-        setError('Your browser could not initialize Web Audio. Please try another browser or reload the page.');
+        setError(AUDIO_INIT_ERROR_TEXT[language]);
         cleanupResources();
         return;
       }
@@ -548,114 +836,88 @@ export function useClaryVoice(): UseClaryVoiceReturn {
       outputAnalyserRef.current = outputAnalyser;
       inputCtxRef.current = inputCtx;
 
-      // Unlock both audio contexts immediately within user gesture
       outputCtx.resume().catch(() => {});
       inputCtx.resume().catch(() => {});
 
-      // Open WebSocket immediately in parallel with microphone permission prompt
-      const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${wsProtocol}//${window.location.host}/api/live`);
-      wsRef.current = ws;
-
       connectTimeoutRef.current = window.setTimeout(() => {
         if (sessionIdRef.current === currentSessionId && !isReadyRef.current) {
-          setError('Connection to Clary timed out. Please try starting again.');
+          setError(TIMEOUT_ERROR_TEXT[language]);
           cleanupResources();
         }
-      }, 15000);
+      }, 18000);
 
-      ws.onopen = () => {
-        if (sessionIdRef.current !== currentSessionId) return;
-        ws.send(
-          JSON.stringify({
-            type: 'start',
-            language,
-            initialPrompt,
-          }),
-        );
+      // Try WebSocket first; if an iframe/proxy blocks WS upgrades (e.g. 302 auth redirect),
+      // silently and instantaneously fall back to HTTP/2 SSE + POST streaming.
+      let fallbackTriggered = false;
+      const triggerHttpFallback = () => {
+        if (fallbackTriggered || sessionIdRef.current !== currentSessionId) return;
+        fallbackTriggered = true;
+        void startHttpStreamTransport(currentSessionId, language, initialPrompt);
       };
 
-      ws.onmessage = (event) => {
-        if (sessionIdRef.current !== currentSessionId) return;
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(String(event.data));
-        } catch {
-          return;
-        }
+      try {
+        transportModeRef.current = 'ws';
+        const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${wsProtocol}//${window.location.host}/api/live`);
+        wsRef.current = ws;
 
-        switch (msg.type) {
-          case 'ready':
-            if (connectTimeoutRef.current !== null) {
-              window.clearTimeout(connectTimeoutRef.current);
-              connectTimeoutRef.current = null;
-            }
-            isReadyRef.current = true;
-            setStatus('listening');
-            break;
-          case 'audio':
-            if (typeof msg.data === 'string') {
-              scheduleAudioChunk(msg.data, currentSessionId);
-            }
-            break;
-          case 'inputTranscript':
-            if (typeof msg.text === 'string') {
-              appendTranscriptChunk('user', msg.text);
-            }
-            break;
-          case 'outputTranscript':
-            if (typeof msg.text === 'string') {
-              appendTranscriptChunk('clary', msg.text);
-            }
-            break;
-          case 'interrupted':
-            clearScheduledPlayback();
-            turnOpenSpeakerRef.current = null;
-            if (isReadyRef.current) {
-              setStatus('listening');
-            }
-            break;
-          case 'turnComplete':
-            turnOpenSpeakerRef.current = null;
-            break;
-          case 'error':
-            setError(
-              typeof msg.message === 'string'
-                ? msg.message
-                : 'Unable to continue the voice session.',
-            );
-            cleanupResources();
-            break;
-          case 'closed':
-            if (sessionIdRef.current === currentSessionId) {
-              cleanupResources();
-            }
-            break;
-        }
-      };
+        wsFallbackTimerRef.current = window.setTimeout(() => {
+          if (sessionIdRef.current === currentSessionId && !isReadyRef.current) {
+            triggerHttpFallback();
+          }
+        }, 3500);
 
-      ws.onerror = () => {
-        if (sessionIdRef.current === currentSessionId) {
-          setError('Connection to Clary was interrupted. Please try starting again.');
+        ws.onopen = () => {
+          if (sessionIdRef.current !== currentSessionId || fallbackTriggered) return;
+          ws.send(
+            JSON.stringify({
+              type: 'start',
+              language,
+              initialPrompt,
+            }),
+          );
+        };
+
+        ws.onmessage = (event) => {
+          if (sessionIdRef.current !== currentSessionId || fallbackTriggered) return;
+          try {
+            const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+            handleServerEvent(msg, currentSessionId);
+          } catch {
+            // Ignore malformed frame
+          }
+        };
+
+        ws.onerror = () => {
+          if (sessionIdRef.current !== currentSessionId) return;
+          if (!isReadyRef.current) {
+            triggerHttpFallback();
+            return;
+          }
+          setError(CONNECTION_ERROR_TEXT[languageRef.current]);
           cleanupResources();
-        }
-      };
+        };
 
-      ws.onclose = () => {
-        if (sessionIdRef.current === currentSessionId) {
+        ws.onclose = () => {
+          if (sessionIdRef.current !== currentSessionId) return;
+          if (!isReadyRef.current) {
+            triggerHttpFallback();
+            return;
+          }
           cleanupResources();
-        }
-      };
+        };
+      } catch {
+        triggerHttpFallback();
+      }
 
-      // Attach microphone concurrently so Clary starts connecting immediately even while user responds to mic prompt
+      // Attach microphone concurrently so Clary starts connecting immediately
       await attachMicrophonePipeline(inputCtx, currentSessionId);
     },
     [
-      appendTranscriptChunk,
       attachMicrophonePipeline,
       cleanupResources,
-      clearScheduledPlayback,
-      scheduleAudioChunk,
+      handleServerEvent,
+      startHttpStreamTransport,
     ],
   );
 
@@ -690,8 +952,17 @@ export function useClaryVoice(): UseClaryVoiceReturn {
       const trimmed = text.trim();
       if (!trimmed) return;
 
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN || !isReadyRef.current) {
+      const isWsOpen =
+        transportModeRef.current === 'ws' &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN &&
+        isReadyRef.current;
+      const isHttpOpen =
+        transportModeRef.current === 'http' &&
+        Boolean(httpSessionIdRef.current) &&
+        isReadyRef.current;
+
+      if (!isWsOpen && !isHttpOpen) {
         await startConversation(language, trimmed);
         return;
       }
@@ -706,15 +977,37 @@ export function useClaryVoice(): UseClaryVoiceReturn {
         },
       ]);
 
-      ws.send(JSON.stringify({ type: 'text', text: trimmed }));
+      if (isWsOpen && wsRef.current) {
+        wsRef.current.send(JSON.stringify({ type: 'text', text: trimmed }));
+      } else if (isHttpOpen && httpSessionIdRef.current) {
+        await fetch(`/api/live/input/${encodeURIComponent(httpSessionIdRef.current)}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'text', text: trimmed }),
+        }).catch(() => {});
+      }
     },
     [startConversation],
   );
 
   const updateSessionLanguage = useCallback((language: LanguageCode) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN && isReadyRef.current) {
-      ws.send(JSON.stringify({ type: 'language', language }));
+    languageRef.current = language;
+    if (!isReadyRef.current) return;
+
+    if (
+      transportModeRef.current === 'ws' &&
+      wsRef.current &&
+      wsRef.current.readyState === WebSocket.OPEN
+    ) {
+      wsRef.current.send(JSON.stringify({ type: 'language', language }));
+    } else if (transportModeRef.current === 'http' && httpSessionIdRef.current) {
+      fetch(`/api/live/input/${encodeURIComponent(httpSessionIdRef.current)}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'language', language }),
+      }).catch(() => {});
     }
   }, []);
 
