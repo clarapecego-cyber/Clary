@@ -60,6 +60,10 @@ export interface LanguageCopy {
     speakerYou: string;
     speakerClary: string;
     micUnavailableHint: string;
+    micDeniedHint: string;
+    micNotFoundHint: string;
+    retryMic: string;
+    dismiss: string;
   };
   sections: {
     experienceIndex: string;
@@ -285,6 +289,12 @@ export const UI_COPY: Record<LanguageCode, LanguageCopy> = {
       speakerYou: 'You',
       speakerClary: 'Clary',
       micUnavailableHint: 'Microphone unavailable — you can still type to hear Clary respond.',
+      micDeniedHint:
+        'Microphone access was blocked by your browser. Allow microphone access in the address bar, then retry, or type below.',
+      micNotFoundHint:
+        'No microphone was detected on this device. Connect a microphone or type below to hear Clary respond.',
+      retryMic: 'Enable microphone',
+      dismiss: 'Dismiss',
     },
     sections: {
       experienceIndex: '01. Professional Experience',
@@ -354,6 +364,12 @@ export const UI_COPY: Record<LanguageCode, LanguageCopy> = {
       speakerClary: 'Clary',
       micUnavailableHint:
         'Microphone indisponible — vous pouvez tout de même écrire pour entendre Clary.',
+      micDeniedHint:
+        'L’accès au microphone est bloqué par votre navigateur. Autorisez le micro dans la barre d’adresse puis réessayez, ou écrivez ci-dessous.',
+      micNotFoundHint:
+        'Aucun microphone n’a été détecté sur cet appareil. Branchez un micro ou écrivez ci-dessous pour entendre Clary.',
+      retryMic: 'Activer le micro',
+      dismiss: 'Fermer',
     },
     sections: {
       experienceIndex: '01. Expérience Professionnelle',
@@ -423,6 +439,12 @@ export const UI_COPY: Record<LanguageCode, LanguageCopy> = {
       speakerClary: 'Clary',
       micUnavailableHint:
         'Micrófono no disponible — igualmente puedes escribir para escuchar a Clary.',
+      micDeniedHint:
+        'Tu navegador bloqueó el acceso al micrófono. Permite el micrófono en la barra de direcciones y vuelve a intentarlo, o escribe abajo.',
+      micNotFoundHint:
+        'No se detectó ningún micrófono en este dispositivo. Conecta un micrófono o escribe abajo para escuchar a Clary.',
+      retryMic: 'Activar micrófono',
+      dismiss: 'Cerrar',
     },
     sections: {
       experienceIndex: '01. Experiencia Profesional',

@@ -127,10 +127,34 @@ async function startServer(): Promise<void> {
     let session: Session | null = null;
     let sessionPromise: Promise<Session> | null = null;
     let isClosed = false;
+    let isAlive = true;
+
+    const pingInterval = setInterval(() => {
+      if (clientWs.readyState !== WebSocket.OPEN) {
+        clearInterval(pingInterval);
+        return;
+      }
+      if (!isAlive) {
+        clientWs.terminate();
+        clearInterval(pingInterval);
+        return;
+      }
+      isAlive = false;
+      try {
+        clientWs.ping();
+      } catch {
+        // Ignore ping errors
+      }
+    }, 20000);
+
+    clientWs.on('pong', () => {
+      isAlive = true;
+    });
 
     const closeSession = () => {
       if (isClosed) return;
       isClosed = true;
+      clearInterval(pingInterval);
       if (session) {
         try {
           session.close();
@@ -217,6 +241,7 @@ async function startServer(): Promise<void> {
             onclose: (event: CloseEvent) => {
               if (isClosed) return;
               isClosed = true;
+              clearInterval(pingInterval);
               session = null;
               sessionPromise = null;
               safeSend(clientWs, {
@@ -279,20 +304,31 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      // Drop premature audio frames until the live session is established
+      if (msgType === 'audio') {
+        if (!session || isClosed || typeof parsed.data !== 'string') return;
+        try {
+          session.sendRealtimeInput({
+            audio: {
+              data: parsed.data,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : 'Failed to relay audio to Clary.';
+          safeSend(clientWs, { type: 'error', message });
+        }
+        return;
+      }
+
       if (!sessionPromise) return;
 
       try {
         const activeSession = session ?? (await sessionPromise);
         if (isClosed || !activeSession) return;
 
-        if (msgType === 'audio' && typeof parsed.data === 'string') {
-          activeSession.sendRealtimeInput({
-            audio: {
-              data: parsed.data,
-              mimeType: 'audio/pcm;rate=16000',
-            },
-          });
-        } else if (msgType === 'text' && typeof parsed.text === 'string') {
+        if (msgType === 'text' && typeof parsed.text === 'string') {
           const trimmed = parsed.text.trim();
           if (trimmed) {
             activeSession.sendRealtimeInput({ text: trimmed });
@@ -307,7 +343,7 @@ async function startServer(): Promise<void> {
         }
       } catch (err) {
         const message =
-          err instanceof Error ? err.message : 'Failed to relay audio to Clary.';
+          err instanceof Error ? err.message : 'Failed to relay message to Clary.';
         safeSend(clientWs, { type: 'error', message });
       }
     });

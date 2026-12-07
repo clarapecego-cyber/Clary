@@ -25,8 +25,16 @@ const LANGUAGES: { code: LanguageCode; label: string }[] = [
   { code: 'es', label: 'Español' },
 ];
 
+function detectInitialLanguage(): LanguageCode {
+  if (typeof navigator === 'undefined') return 'en';
+  const lang = (navigator.language || '').toLowerCase();
+  if (lang.startsWith('fr')) return 'fr';
+  if (lang.startsWith('es')) return 'es';
+  return 'en';
+}
+
 export default function App() {
-  const [language, setLanguage] = useState<LanguageCode>('en');
+  const [language, setLanguage] = useState<LanguageCode>(detectInitialLanguage);
   const [textInput, setTextInput] = useState('');
   const [cvModalOpen, setCvModalOpen] = useState(false);
 
@@ -38,10 +46,12 @@ export default function App() {
     isActive,
     isMuted,
     micUnavailable,
+    micIssue,
     error,
     transcript,
     startConversation,
     stopConversation,
+    retryMicrophone,
     toggleMute,
     sendTextMessage,
     updateSessionLanguage,
@@ -275,8 +285,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleToggleVoice}
-                      disabled={status === 'connecting'}
-                      className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2.5 rounded-lg px-6 py-2.5 text-sm font-medium transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7A5C3E] disabled:cursor-wait disabled:opacity-60 whitespace-nowrap shrink-0 ${
+                      className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2.5 rounded-lg px-6 py-2.5 text-sm font-medium transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7A5C3E] whitespace-nowrap shrink-0 ${
                         isActive
                           ? 'bg-[#7A5C3E] text-[#FCF9F4] hover:bg-[#664C32]'
                           : 'bg-[#1E1B18] text-[#FCF9F4] hover:bg-[#352F29]'
@@ -319,11 +328,26 @@ export default function App() {
                         )}
                       </button>
                     )}
+
+                    {isActive && micUnavailable && (
+                      <button
+                        type="button"
+                        onClick={() => void retryMicrophone()}
+                        className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-[#1E1B18]/15 bg-[#F7F3EC] px-4 py-2.5 text-sm font-medium text-[#1E1B18] transition-colors duration-150 hover:bg-[#EFE8DC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7A5C3E] whitespace-nowrap shrink-0"
+                      >
+                        <Mic className="h-4 w-4 text-[#7A5C3E]" aria-hidden="true" />
+                        <span>{copy.voice.retryMic}</span>
+                      </button>
+                    )}
                   </div>
 
                   {micUnavailable && isActive && (
-                    <p className="mt-4 text-xs text-[#7A5C3E]">
-                      {copy.voice.micUnavailableHint}
+                    <p className="mt-4 text-xs leading-relaxed text-[#7A5C3E]">
+                      {micIssue === 'denied'
+                        ? copy.voice.micDeniedHint
+                        : micIssue === 'not-found'
+                          ? copy.voice.micNotFoundHint
+                          : copy.voice.micUnavailableHint}
                     </p>
                   )}
 
@@ -344,7 +368,7 @@ export default function App() {
                         onClick={clearError}
                         className="cursor-pointer text-xs font-medium text-[#7A5C3E] underline underline-offset-2 shrink-0"
                       >
-                        Dismiss
+                        {copy.voice.dismiss}
                       </button>
                     </div>
                   )}
